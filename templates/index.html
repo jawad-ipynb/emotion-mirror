@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Emotion Mirror</title>
+<style>
+:root{--bg:#eef1f6;--ink:#1b2430;--mut:#5d6b7e;--card:#fff;--line:#d5dbe5;--acc:#0f8b8d;--err:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#141a22;--ink:#e8edf4;--mut:#93a1b5;--card:#1d2530;--line:#2d3745;--acc:#35b9bb;--err:#ff8a80}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Segoe UI",system-ui,sans-serif}
+h1{font:600 2rem/1.1 Georgia,serif;margin:0}h2{font-size:1.05rem;margin:0 0 .6rem}
+.wrap{max-width:980px;margin:0 auto;padding:24px 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px}
+input,button{font:inherit;padding:.6rem .8rem;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+input{width:100%;margin-bottom:.6rem}
+button{cursor:pointer;background:var(--acc);color:#fff;border:0;font-weight:600}
+button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.hide{display:none!important}.err{color:var(--err);min-height:1.4em;margin:.4rem 0 0}
+.bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}
+.grid{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}@media(max-width:760px){.grid{grid-template-columns:1fr}}
+video{width:100%;border-radius:10px;background:#000;transform:scaleX(-1)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.row input{flex:1;margin:0;min-width:120px}
+#result{font:600 2.6rem/1.1 Georgia,serif;margin:.2rem 0}
+.tabs{display:flex;gap:8px;margin-bottom:12px}.tabs button{flex:1}
+.auth{max-width:380px;margin:8vh auto}
+ul{list-style:none;padding:0;margin:0}li{padding:8px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:8px}
+li small{color:var(--mut)}.chip{display:inline-block;padding:0 .6rem;border-radius:99px;background:var(--acc);color:#fff;font-size:.85rem}
+.mut{color:var(--mut)}
+</style></head><body><div class="wrap">
+
+<section id="auth" class="auth card hide">
+  <h1>Emotion Mirror</h1><p class="mut">Sign in to see how you feel, and let it remember you.</p>
+  <div class="tabs"><button id="tLogin" type="button">Log in</button><button id="tSignup" class="ghost" type="button">Sign up</button></div>
+  <input id="u" placeholder="Username" autocomplete="username">
+  <input id="p" type="password" placeholder="Password (6+ characters)" autocomplete="current-password">
+  <button id="go" type="button" style="width:100%">Log in</button><p id="aerr" class="err"></p>
+</section>
+
+<section id="app" class="hide">
+  <div class="bar"><h1>Emotion Mirror</h1><div><span id="who" class="mut"></span> <button class="ghost" id="out" type="button">Log out</button></div></div>
+  <div class="grid">
+    <div class="card">
+      <video id="vid" autoplay playsinline muted></video><canvas id="cv" class="hide"></canvas>
+      <div class="row"><button id="scan" type="button">Check my emotion</button>
+        <button id="auto" class="ghost" type="button">Auto-check: off</button></div>
+      <div id="result" class="hide"></div><div id="who2" class="mut"></div><div id="note" class="mut"></div>
+      <p id="err" class="err" role="alert"></p>
+      <h2 style="margin-top:14px">Remember someone</h2>
+      <div class="row"><input id="name" placeholder="Name, e.g. Ayesha"><button id="rem" type="button">Save this face</button></div>
+      <p class="mut" style="font-size:.9rem">Look at the camera, slightly turn your head while it captures 5 photos.</p>
+    </div>
+    <div>
+      <div class="card"><h2>Recent emotions</h2><ul id="hist"></ul></div>
+      <div class="card" style="margin-top:16px"><h2>People I remember</h2><ul id="ppl"></ul></div>
+    </div>
+  </div>
+</section></div>
+
+<script>
+const $=id=>document.getElementById(id);let mode="login",timer=null,busy=false;
+const api=async(url,method="GET",body)=>{const r=await fetch(url,{method,headers:{"Content-Type":"application/json"},body:body&&JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||"Something went wrong");return j};
+const EMO={happy:"😄",sad:"😢",angry:"😠",surprised:"😲",fearful:"😨",disgusted:"🤢",neutral:"😐"};
+
+function setMode(m){mode=m;$("tLogin").className=m=="login"?"":"ghost";$("tSignup").className=m=="signup"?"":"ghost";
+  $("go").textContent=m=="login"?"Log in":"Create account";$("aerr").textContent=""}
+$("tLogin").onclick=()=>setMode("login");$("tSignup").onclick=()=>setMode("signup");
+$("go").onclick=async()=>{try{await api("/api/"+mode,"POST",{username:$("u").value,password:$("p").value});start()}catch(e){$("aerr").textContent=e.message}};
+$("p").onkeydown=e=>{if(e.key=="Enter")$("go").click()};
+$("out").onclick=async()=>{await api("/api/logout","POST");stop();location.reload()};
+
+async function start(){const me=await api("/api/me");if(!me.username){$("auth").classList.remove("hide");return}
+  $("auth").classList.add("hide");$("app").classList.remove("hide");$("who").textContent="Signed in as "+me.username;
+  try{$("vid").srcObject=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}})}
+  catch{$("err").textContent="Camera blocked. Allow camera access in your browser and reload."}
+  refresh()}
+function stop(){clearInterval(timer);const s=$("vid").srcObject;s&&s.getTracks().forEach(t=>t.stop())}
+function frame(){const v=$("vid"),c=$("cv");c.width=v.videoWidth;c.height=v.videoHeight;c.getContext("2d").drawImage(v,0,0);return c.toDataURL("image/jpeg",.9)}
+
+async function scan(){if(busy)return;busy=true;$("scan").textContent="Looking…";$("err").textContent="";
+  try{const r=await api("/api/analyze","POST",{image:frame()});
+    $("result").classList.remove("hide");$("result").textContent=(EMO[r.emotion]||"")+" "+r.emotion;
+    $("who2").textContent=r.person=="Unknown"?"I don't know this person yet.":"This is "+r.person;$("note").textContent=r.note;refresh()}
+  catch(e){$("err").textContent=e.message}finally{busy=false;$("scan").textContent="Check my emotion"}}
+$("scan").onclick=scan;
+$("auto").onclick=()=>{if(timer){clearInterval(timer);timer=null;$("auto").textContent="Auto-check: off"}
+  else{scan();timer=setInterval(scan,8000);$("auto").textContent="Auto-check: every 8s"}};
+
+$("rem").onclick=async()=>{const name=$("name").value.trim();if(!name){$("err").textContent="Enter a name first.";return}
+  $("rem").textContent="Capturing…";const imgs=[];for(let i=0;i<5;i++){imgs.push(frame());await new Promise(r=>setTimeout(r,500))}
+  try{const r=await api("/api/remember","POST",{name,images:imgs});$("err").textContent="";$("name").value="";$("who2").textContent="Saved "+r.name+" ("+r.saved+" photos).";refresh()}
+  catch(e){$("err").textContent=e.message}$("rem").textContent="Save this face"};
+
+async function refresh(){
+  const h=await api("/api/history");$("hist").innerHTML=h.length?h.map(x=>`<li><span>${EMO[x.emotion]||""} <b>${x.emotion}</b> · ${esc(x.person)}</span><small>${x.ts.slice(5,16)}</small></li>`).join(""):'<li class="mut">No checks yet. Press “Check my emotion”.</li>';
+  const p=await api("/api/people");$("ppl").innerHTML=p.length?p.map(n=>`<li><span>${esc(n)}</span><button class="ghost" data-n="${esc(n)}">Forget</button></li>`).join(""):'<li class="mut">Nobody saved yet.</li>';
+  document.querySelectorAll("#ppl button").forEach(b=>b.onclick=async()=>{await api("/api/people/"+encodeURIComponent(b.dataset.n),"DELETE");refresh()})}
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+start();
+</script></body></html>
