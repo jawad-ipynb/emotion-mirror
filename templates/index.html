@@ -49,6 +49,9 @@ li small{color:var(--mut)}.chip{display:inline-block;padding:0 .6rem;border-radi
       <p class="mut" style="font-size:.9rem">Look at the camera, slightly turn your head while it captures 5 photos.</p>
     </div>
     <div>
+      <div class="card" style="margin-bottom:16px"><h2>Mirror says</h2><div id="chat" style="max-height:210px;overflow:auto"></div>
+        <div class="row"><input id="msg" placeholder="Talk to Mirror"><button id="send" type="button">Send</button></div></div>
+      <div class="card" style="margin-bottom:16px"><h2>Your mood, last 14 days</h2><canvas id="chart" width="400" height="120" style="width:100%"></canvas><p id="ins" class="mut" style="margin:.4rem 0 0"></p></div>
       <div class="card"><h2>Recent emotions</h2><ul id="hist"></ul></div>
       <div class="card" style="margin-top:16px"><h2>People I remember</h2><ul id="ppl"></ul></div>
     </div>
@@ -76,11 +79,24 @@ async function start(){const me=await api("/api/me");if(!me.username){$("auth").
 function stop(){clearInterval(timer);const s=$("vid").srcObject;s&&s.getTracks().forEach(t=>t.stop())}
 function frame(){const v=$("vid"),c=$("cv");c.width=v.videoWidth;c.height=v.videoHeight;c.getContext("2d").drawImage(v,0,0);return c.toDataURL("image/jpeg",.9)}
 
+let curPerson=null;
+const bubble=(role,t)=>{const d=document.createElement("p");d.style.cssText="margin:.3rem 0;"+(role=="user"?"text-align:right;color:var(--mut)":"");d.textContent=t;$("chat").append(d);$("chat").scrollTop=1e9};
+async function say(message){try{bubble("assistant",(await api("/api/chat","POST",{message,person:curPerson})).reply)}catch(e){bubble("assistant","(Chat unavailable: "+e.message+")")}}
+$("send").onclick=()=>{const m=$("msg").value.trim();if(!m)return;$("msg").value="";bubble("user",m);say(m)};
+$("msg").onkeydown=e=>{if(e.key=="Enter")$("send").click()};
 async function scan(){if(busy)return;busy=true;$("scan").textContent="Looking…";$("err").textContent="";
-  try{const r=await api("/api/analyze","POST",{image:frame()});
+  try{const imgs=[];for(let i=0;i<3;i++){imgs.push(frame());await new Promise(r=>setTimeout(r,350))}
+    const r=await api("/api/analyze","POST",{images:imgs});curPerson=r.person=="Unknown"?null:r.person;
     $("result").classList.remove("hide");$("result").textContent=(EMO[r.emotion]||"")+" "+r.emotion;
-    $("who2").textContent=r.person=="Unknown"?"I don't know this person yet.":"This is "+r.person;$("note").textContent=r.note;refresh()}
+    $("who2").textContent=(r.person=="Unknown"?"I don't know this person yet.":"This is "+r.person)+" · "+r.confidence+"% sure"+(r.secondary?" · a hint of "+r.secondary:"");
+    $("note").textContent=r.note;refresh();say("")}
   catch(e){$("err").textContent=e.message}finally{busy=false;$("scan").textContent="Check my emotion"}}
+async function drawInsights(){const r=await api("/api/insights"),c=$("chart"),x=c.getContext("2d"),d=r.daily,css=getComputedStyle(document.body);
+  x.clearRect(0,0,400,120);x.strokeStyle=css.getPropertyValue("--line");x.beginPath();x.moveTo(0,60);x.lineTo(400,60);x.stroke();
+  x.strokeStyle=x.fillStyle=css.getPropertyValue("--acc");x.lineWidth=2;x.beginPath();
+  const P=(p,i)=>[d.length>1?12+i*376/(d.length-1):200,60-p.score*50];
+  d.forEach((p,i)=>{const[a,b]=P(p,i);i?x.lineTo(a,b):x.moveTo(a,b)});x.stroke();
+  d.forEach((p,i)=>{const[a,b]=P(p,i);x.beginPath();x.arc(a,b,3.5,0,7);x.fill()});$("ins").textContent=r.summary}
 $("scan").onclick=scan;
 $("auto").onclick=()=>{if(timer){clearInterval(timer);timer=null;$("auto").textContent="Auto-check: off"}
   else{scan();timer=setInterval(scan,8000);$("auto").textContent="Auto-check: every 8s"}};
@@ -90,7 +106,7 @@ $("rem").onclick=async()=>{const name=$("name").value.trim();if(!name){$("err").
   try{const r=await api("/api/remember","POST",{name,images:imgs});$("err").textContent="";$("name").value="";$("who2").textContent="Saved "+r.name+" ("+r.saved+" photos).";refresh()}
   catch(e){$("err").textContent=e.message}$("rem").textContent="Save this face"};
 
-async function refresh(){
+async function refresh(){drawInsights();
   const h=await api("/api/history");$("hist").innerHTML=h.length?h.map(x=>`<li><span>${EMO[x.emotion]||""} <b>${x.emotion}</b> · ${esc(x.person)}</span><small>${x.ts.slice(5,16)}</small></li>`).join(""):'<li class="mut">No checks yet. Press “Check my emotion”.</li>';
   const p=await api("/api/people");$("ppl").innerHTML=p.length?p.map(n=>`<li><span>${esc(n)}</span><button class="ghost" data-n="${esc(n)}">Forget</button></li>`).join(""):'<li class="mut">Nobody saved yet.</li>';
   document.querySelectorAll("#ppl button").forEach(b=>b.onclick=async()=>{await api("/api/people/"+encodeURIComponent(b.dataset.n),"DELETE");refresh()})}

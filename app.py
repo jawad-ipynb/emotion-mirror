@@ -1,6 +1,8 @@
 """Emotion Mirror - Flask + OpenCV + Ollama vision model.
 Login/signup, camera emotion detection, remembers faces, keeps emotion history."""
-import base64, os, re, json, sqlite3, secrets
+import base64, os, re, json, sqlite3, secrets, datetime
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import cv2, numpy as np, requests
 from flask import Flask, g, jsonify, render_template, request, session
@@ -12,13 +14,17 @@ DB = DATA / "app.db"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llava")  # or moondream, llama3.2-vision, minicpm-v
 EMOTIONS = ["happy", "sad", "angry", "surprised", "fearful", "disgusted", "neutral"]
-MATCH_THRESHOLD = 75  # LBPH distance: lower = better match
+CHAT_MODEL = os.getenv("OLLAMA_CHAT_MODEL", OLLAMA_MODEL)  # text model for the companion, e.g. llama3.2
+VALENCE = {"happy": 1, "surprised": .3, "neutral": 0, "fearful": -.5, "disgusted": -.6, "angry": -.7, "sad": -.8}
+MATCH_THRESHOLD = 75  # face match distance: lower = stricter
 
 app = Flask(__name__)
 key_file = DATA / "secret.key"
 if not key_file.exists(): key_file.write_text(secrets.token_hex(32))
 app.secret_key = key_file.read_text()
-detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+detector = cv2.CascadeClassifier(os.path.join(getattr(getattr(cv2, "data", None), "haarcascades", ""),
+                                              "haarcascade_frontalface_default.xml"))
+if detector.empty(): raise SystemExit("Face detector file not found. Try: pip install --upgrade opencv-contrib-python")
 
 # ---------- database ----------
 def db():
@@ -38,7 +44,13 @@ def init_db():
     CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, user_id INT, name TEXT, UNIQUE(user_id,name));
     CREATE TABLE IF NOT EXISTS emotions(id INTEGER PRIMARY KEY, user_id INT, person TEXT,
         emotion TEXT, note TEXT, ts TEXT DEFAULT (datetime('now','localtime')));
-    """); c.commit(); c.close()
+    CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, user_id INT, role TEXT, content TEXT, ts TEXT DEFAULT (datetime('now','localtime')));
+    CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY, user_id INT, person TEXT, fact TEXT);
+    """)
+    for col in ("confidence INT", "secondary TEXT"):
+        try: c.execute("ALTER TABLE emotions ADD COLUMN " + col)
+        except sqlite3.OperationalError: pass
+    c.commit(); c.close()
 
 def login_required(f):
     def w(*a, **k):
@@ -93,6 +105,19 @@ def find_face(img):
     x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
     return img[y:y+h, x:x+w], cv2.resize(gray[y:y+h, x:x+w], (200, 200))
 
+class PixelNN:
+    """Fallback face matcher, used only if cv2.face (opencv-contrib) is unavailable."""
+    def _v(self, im):
+        v = cv2.resize(im, (48, 48)).astype(np.float32).ravel(); v -= v.mean()
+        return v / (np.linalg.norm(v) + 1e-6)
+    def train(self, imgs, labels): self.X = np.stack([self._v(i) for i in imgs]); self.y = list(labels)
+    def predict(self, im):
+        sim = self.X @ self._v(im); i = int(np.argmax(sim)); return self.y[i], float((1 - sim[i]) * 500)
+
+def make_recognizer():
+    try: return cv2.face.LBPHFaceRecognizer_create()
+    except AttributeError: return PixelNN()
+
 _models = {}  # user_id -> (recognizer, label->name)
 def recognizer(uid):
     if uid in _models: return _models[uid]
@@ -103,44 +128,120 @@ def recognizer(uid):
             imgs.append(cv2.imread(str(f), 0)); labels.append(i)
     rec = None
     if imgs:
-        rec = cv2.face.LBPHFaceRecognizer_create(); rec.train(imgs, np.array(labels))
+        rec = make_recognizer(); rec.train(imgs, np.array(labels))
     _models[uid] = (rec, names); return _models[uid]
 
 def who_is(uid, gray_face):
     rec, names = recognizer(uid)
-    if rec is None: return "Unknown"
+    if rec is None: return "Unknown", 999
     label, dist = rec.predict(gray_face)
-    return names[label] if dist < MATCH_THRESHOLD else "Unknown"
+    return (names[label], dist) if dist < MATCH_THRESHOLD else ("Unknown", dist)
 
-def ask_ollama(face_bgr):
-    ok, buf = cv2.imencode(".jpg", cv2.resize(face_bgr, (336, 336)))
-    prompt = ("Look at the facial expression of the person. Reply ONLY with JSON: "
-              '{"emotion": "<one of ' + ", ".join(EMOTIONS) + '>", "note": "<max 12 words why>"}')
-    r = requests.post(f"{OLLAMA_URL}/api/chat", timeout=120, json={
-        "model": OLLAMA_MODEL, "stream": False, "format": "json",
-        "messages": [{"role": "user", "content": prompt,
-                      "images": [base64.b64encode(buf).decode()]}]})
-    r.raise_for_status()
-    txt = r.json()["message"]["content"]
-    try: j = json.loads(txt)
-    except Exception: j = {"emotion": next((e for e in EMOTIONS if e in txt.lower()), "neutral"), "note": ""}
-    emo = str(j.get("emotion", "neutral")).lower()
-    return (emo if emo in EMOTIONS else "neutral"), str(j.get("note", ""))[:120]
+def ollama(model, messages, fmt=None, temp=0.1):
+    body = {"model": model, "messages": messages, "stream": False, "keep_alive": "15m",
+            "options": {"temperature": temp}}
+    if fmt: body["format"] = fmt
+    r = requests.post(f"{OLLAMA_URL}/api/chat", json=body, timeout=180); r.raise_for_status()
+    return r.json()["message"]["content"]
 
-# ---------- api ----------
+def parse_json(txt):
+    try: return json.loads(txt)
+    except Exception:
+        m = re.search(r"\{.*\}", txt, re.S)
+        try: return json.loads(m.group(0)) if m else {}
+        except Exception: return {}
+
+PROMPT = ("You are a careful facial-expression analyst. Describe only what is visible on the face, then decide. "
+ "Rules: a relaxed face is neutral. Pick surprised ONLY if eyebrows are clearly raised AND eyes/mouth are wide open. "
+ "Pick happy for a smile or raised cheeks. Ignore the background. "
+ 'Reply ONLY JSON: {"eyebrows":"","eyes":"","mouth":"","emotion":"LIST","secondary":"LIST or none","confidence":0-100}. '
+ "Each description max 6 words.").replace("LIST", "|".join(EMOTIONS))
+
+def analyze_face(face_bgr):
+    _, buf = cv2.imencode(".jpg", cv2.resize(face_bgr, (336, 336)))
+    j = parse_json(ollama(OLLAMA_MODEL, [{"role": "user", "content": PROMPT,
+                  "images": [base64.b64encode(buf).decode()]}], fmt="json"))
+    emo = str(j.get("emotion", "neutral")).lower().strip()
+    emo = emo if emo in EMOTIONS else "neutral"
+    sec = str(j.get("secondary", "none")).lower().strip()
+    try: conf = max(1, min(100, int(j.get("confidence", 60))))
+    except Exception: conf = 60
+    cues = ", ".join(str(j.get(k, "")) for k in ("eyebrows", "eyes", "mouth") if j.get(k))[:140]
+    return emo, (sec if sec in EMOTIONS else None), conf, cues
+
 @app.post("/api/analyze")
 @login_required
 def analyze():
-    found = find_face(decode(request.get_json()["image"]))
-    if not found: return jsonify(error="No face found. Face the camera in good light."), 422
-    face_bgr, gray = found
-    person = who_is(session["uid"], gray)
-    try: emo, note = ask_ollama(face_bgr)
-    except requests.RequestException as e:
+    uid = session["uid"]
+    faces = [f for f in (find_face(decode(i)) for i in request.get_json()["images"]) if f]
+    if not faces: return jsonify(error="No face found. Face the camera in good light."), 422
+    ids = [who_is(uid, g) for _, g in faces]
+    person = Counter(n for n, _ in ids).most_common(1)[0][0]
+    try:
+        with ThreadPoolExecutor(3) as ex: res = list(ex.map(lambda f: analyze_face(f[0]), faces))
+    except requests.RequestException:
         return jsonify(error=f"Ollama not reachable or model '{OLLAMA_MODEL}' missing. Run: ollama pull {OLLAMA_MODEL}"), 503
-    db().execute("INSERT INTO emotions(user_id,person,emotion,note) VALUES(?,?,?,?)",
-                 (session["uid"], person, emo, note)); db().commit()
-    return jsonify(person=person, emotion=emo, note=note)
+    score = Counter()
+    for e, _, c, _ in res: score[e] += c          # confidence-weighted vote across frames
+    emo = score.most_common(1)[0][0]
+    conf = round(100 * score[emo] / sum(score.values()))
+    sec = next((s for e, s, _, _ in res if e == emo and s and s != emo), None)
+    cues = next(c for e, _, _, c in res if e == emo)
+    if person != "Unknown":                         # self-improving: learn from confident matches
+        d = FACES / str(uid) / person
+        if min(dd for n, dd in ids if n == person) < 45 and len(list(d.glob("*.jpg"))) < 30:
+            cv2.imwrite(str(d / f"auto{secrets.token_hex(3)}.jpg"), faces[0][1]); _models.pop(uid, None)
+    db().execute("INSERT INTO emotions(user_id,person,emotion,note,confidence,secondary) VALUES(?,?,?,?,?,?)",
+                 (uid, person, emo, cues, conf, sec)); db().commit()
+    return jsonify(person=person, emotion=emo, note=cues, confidence=conf, secondary=sec)
+
+@app.post("/api/chat")
+@login_required
+def chat():
+    uid, d, j = session["uid"], db(), request.get_json()
+    msg = (j.get("message") or "").strip(); person = j.get("person") or session["username"]
+    recent = [r["emotion"] for r in d.execute(
+        "SELECT emotion FROM emotions WHERE user_id=? AND person=? ORDER BY id DESC LIMIT 10", (uid, person))]
+    if not recent:
+        recent = [r["emotion"] for r in d.execute("SELECT emotion FROM emotions WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,))]
+    mem = [r["fact"] for r in d.execute("SELECT fact FROM memories WHERE user_id=? AND person=? ORDER BY id DESC LIMIT 12", (uid, person))]
+    hist = [{"role": r["role"], "content": r["content"]} for r in reversed(d.execute(
+        "SELECT role,content FROM chat WHERE user_id=? ORDER BY id DESC LIMIT 8", (uid,)).fetchall())]
+    system = (f"You are Mirror, a warm, perceptive companion who can see {person} through their camera. "
+      f"Local time: {datetime.datetime.now():%A %H:%M}. Current emotion: {recent[0] if recent else 'unknown'}. "
+      f"Recent emotions, newest first: {', '.join(recent) or 'none'}. Things you remember about {person}: {'; '.join(mem) or 'nothing yet'}. "
+      "Reply in max 3 short sentences. Notice mood changes, use what you remember, ask at most one gentle question, never diagnose. "
+      'Reply ONLY JSON: {"reply":"...","remember":"a lasting personal fact the user just shared, else empty string"}')
+    user = msg or "(I just pressed check. React to how I look right now.)"
+    try: out = parse_json(ollama(CHAT_MODEL, [{"role": "system", "content": system}] + hist +
+                                 [{"role": "user", "content": user}], fmt="json", temp=0.7))
+    except requests.RequestException: return jsonify(error="Chat model not reachable."), 503
+    reply = str(out.get("reply") or "I'm here.")[:500]
+    if msg: d.execute("INSERT INTO chat(user_id,role,content) VALUES(?,?,?)", (uid, "user", msg))
+    d.execute("INSERT INTO chat(user_id,role,content) VALUES(?,?,?)", (uid, "assistant", reply))
+    fact = str(out.get("remember") or "").strip()[:200]
+    if msg and fact: d.execute("INSERT INTO memories(user_id,person,fact) VALUES(?,?,?)", (uid, person, fact))
+    d.commit(); return jsonify(reply=reply)
+
+@app.get("/api/insights")
+@login_required
+def insights():
+    rows = db().execute("SELECT emotion,ts FROM emotions WHERE user_id=? AND ts>=datetime('now','-14 days','localtime') ORDER BY id",
+                        (session["uid"],)).fetchall()
+    if not rows: return jsonify(daily=[], summary="No data yet. Run a few checks and patterns will appear here.")
+    day, hour = {}, {}
+    for r in rows:
+        v = VALENCE[r["emotion"]]; day.setdefault(r["ts"][:10], []).append(v); hour.setdefault(int(r["ts"][11:13]), []).append(v)
+    daily = [{"day": k, "score": round(sum(v) / len(v), 2)} for k, v in day.items()]
+    top, n = Counter(r["emotion"] for r in rows).most_common(1)[0], len(rows)
+    s = f"Mostly {top[0]} ({round(100*top[1]/n)}% of {n} checks)."
+    hs = {h: sum(v) / len(v) for h, v in hour.items() if len(v) >= 2}
+    if hs: s += f" You tend to feel best around {max(hs, key=hs.get):02d}:00."
+    vals = [VALENCE[r["emotion"]] for r in rows]
+    if n >= 6:
+        a, b = sum(vals[-3:]) / 3, sum(vals[-6:-3]) / 3
+        s += " Lately your mood is " + ("improving." if a - b > .25 else "dipping." if b - a > .25 else "steady.")
+    return jsonify(daily=daily, summary=s)
 
 @app.post("/api/remember")
 @login_required
