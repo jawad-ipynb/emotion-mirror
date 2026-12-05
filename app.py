@@ -279,6 +279,16 @@ def history():
     rows = db().execute("SELECT person,emotion,note,ts FROM emotions WHERE user_id=? ORDER BY id DESC LIMIT 20",
                         (session["uid"],)).fetchall()
     return jsonify([dict(r) for r in rows])
-
+@app.post("/api/contact")
+def contact():
+    j = request.get_json(force=True)
+    name, email, msg = [(j.get(k) or "").strip() for k in ("name", "email", "message")]
+    if not name or "@" not in email or not msg:
+        return jsonify(error="Please fill in your name, a valid email and a message."), 400
+    c = db()
+    c.execute("CREATE TABLE IF NOT EXISTS contact(id INTEGER PRIMARY KEY, name TEXT, email TEXT, message TEXT, "
+              "ts TEXT DEFAULT (datetime('now','localtime')))")
+    c.execute("INSERT INTO contact(name,email,message) VALUES(?,?,?)", (name[:80], email[:120], msg[:2000]))
+    c.commit(); return jsonify(ok=True)
 if __name__ == "__main__":
     init_db(); app.run(debug=False, port=5000)
